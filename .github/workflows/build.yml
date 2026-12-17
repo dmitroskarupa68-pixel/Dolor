@@ -1,0 +1,284 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.2
+      - name: Generate project
+        run: |
+          mkdir -p proj
+          cat > proj/settings.gradle <<'EOF_FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "DollarRain"
+          include ':app'
+          EOF_FILE
+          cat > proj/build.gradle <<'EOF_FILE'
+          plugins {
+              id 'com.android.application' version '8.1.0' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.0' apply false
+          }
+          EOF_FILE
+          cat > proj/gradle.properties <<'EOF_FILE'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF_FILE
+          mkdir -p proj/app
+          cat > proj/app/build.gradle <<'EOF_FILE'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+          android {
+              namespace 'com.example.dollarrain'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.example.dollarrain"
+                  minSdk 26
+                  targetSdk 33
+                  versionCode 1
+                  versionName "1.0"
+              }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = '17' }
+          }
+          EOF_FILE
+          mkdir -p proj/app/src/main
+          cat > proj/app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <application android:label="Dollar Rain" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".OverlayService" android:exported="false"/>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p proj/app/src/main/java/com/example/dollarrain
+          cat > proj/app/src/main/java/com/example/dollarrain/Rain.kt <<'EOF_FILE'
+          package com.example.dollarrain
+
+          object Rain {
+              @Volatile var speed = 4
+              @Volatile var count = 60
+          }
+          EOF_FILE
+          mkdir -p proj/app/src/main/java/com/example/dollarrain
+          cat > proj/app/src/main/java/com/example/dollarrain/RainView.kt <<'EOF_FILE'
+          package com.example.dollarrain
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Typeface
+          import android.view.View
+          import kotlin.math.sin
+          import kotlin.random.Random
+
+          class RainView(ctx: Context) : View(ctx) {
+              private class Drop(var x: Float, var y: Float, val size: Float, val v: Float,
+                                 var rot: Float, val rotV: Float, val alpha: Int, var sway: Float)
+
+              private val drops = ArrayList<Drop>()
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.parseColor("#22c55e")
+                  textAlign = Paint.Align.CENTER
+                  typeface = Typeface.DEFAULT_BOLD
+                  setShadowLayer(8f, 0f, 0f, Color.parseColor("#22c55e"))
+              }
+
+              private fun make(randomY: Boolean): Drop {
+                  val s = 40f + Random.nextFloat() * 90f
+                  return Drop(
+                      Random.nextFloat() * width, if (randomY) Random.nextFloat() * height else -s, s,
+                      0.5f + Random.nextFloat() * 1.5f, Random.nextFloat() * 360f,
+                      (Random.nextFloat() - 0.5f) * 3f, 100 + Random.nextInt(155), Random.nextFloat() * 6.28f
+                  )
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  if (width == 0) return
+                  while (drops.size < Rain.count) drops.add(make(true))
+                  while (drops.size > Rain.count) drops.removeAt(drops.size - 1)
+                  for (i in drops.indices) {
+                      var d = drops[i]
+                      d.y += d.v * Rain.speed * 2f
+                      d.sway += 0.03f
+                      d.x += sin(d.sway) * 1.5f
+                      d.rot += d.rotV
+                      if (d.y > height + d.size) { d = make(false); drops[i] = d }
+                      paint.textSize = d.size
+                      paint.alpha = d.alpha
+                      canvas.save()
+                      canvas.translate(d.x, d.y)
+                      canvas.rotate(d.rot)
+                      canvas.drawText("$", 0f, d.size / 3f, paint)
+                      canvas.restore()
+                  }
+                  postInvalidateOnAnimation()
+              }
+          }
+          EOF_FILE
+          mkdir -p proj/app/src/main/java/com/example/dollarrain
+          cat > proj/app/src/main/java/com/example/dollarrain/OverlayService.kt <<'EOF_FILE'
+          package com.example.dollarrain
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Intent
+          import android.graphics.PixelFormat
+          import android.os.IBinder
+          import android.view.WindowManager
+
+          class OverlayService : Service() {
+              companion object { @Volatile var running = false }
+
+              private var view: RainView? = null
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("rain", "Dollar Rain", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "rain")
+                      .setContentTitle("Dollar Rain")
+                      .setSmallIcon(android.R.drawable.star_on)
+                      .build()
+                  startForeground(1, n)
+
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  view = RainView(this)
+                  getSystemService(WindowManager::class.java).addView(view, lp)
+                  running = true
+              }
+
+              override fun onDestroy() {
+                  view?.let { getSystemService(WindowManager::class.java).removeView(it) }
+                  view = null
+                  running = false
+                  super.onDestroy()
+              }
+          }
+          EOF_FILE
+          mkdir -p proj/app/src/main/java/com/example/dollarrain
+          cat > proj/app/src/main/java/com/example/dollarrain/MainActivity.kt <<'EOF_FILE'
+          package com.example.dollarrain
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.LinearLayout
+          import android.widget.SeekBar
+          import android.widget.Switch
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+              private lateinit var sw: Switch
+              private var syncing = false
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+
+                  val prefs = getSharedPreferences("s", MODE_PRIVATE)
+                  Rain.speed = prefs.getInt("speed", 4)
+                  Rain.count = prefs.getInt("count", 60)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 120, 48, 48)
+                  }
+                  val title = TextView(this).apply {
+                      text = "Dollar Rain \$"
+                      textSize = 26f
+                      gravity = Gravity.CENTER
+                  }
+                  sw = Switch(this).apply {
+                      text = "Включить дождь из \$"
+                      textSize = 18f
+                      setPadding(0, 48, 0, 48)
+                  }
+                  sw.setOnCheckedChangeListener { _, on ->
+                      if (syncing) return@setOnCheckedChangeListener
+                      if (on) {
+                          if (!Settings.canDrawOverlays(this)) {
+                              startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                  Uri.parse("package:$packageName")))
+                              Toast.makeText(this, "Разреши «Поверх других окон»", Toast.LENGTH_LONG).show()
+                              syncing = true; sw.isChecked = false; syncing = false
+                          } else startForegroundService(Intent(this, OverlayService::class.java))
+                      } else stopService(Intent(this, OverlayService::class.java))
+                  }
+
+                  fun slider(label: String, min: Int, max: Int, value: Int, onChange: (Int) -> Unit) {
+                      root.addView(TextView(this).apply { text = label; setPadding(0, 32, 0, 0) })
+                      root.addView(SeekBar(this).apply {
+                          this.max = max - min
+                          progress = value - min
+                          setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                              override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) = onChange(p + min)
+                              override fun onStartTrackingTouch(s: SeekBar?) {}
+                              override fun onStopTrackingTouch(s: SeekBar?) {
+                                  prefs.edit().putInt("speed", Rain.speed).putInt("count", Rain.count).apply()
+                              }
+                          })
+                      })
+                  }
+
+                  root.addView(title)
+                  root.addView(sw)
+                  slider("Скорость", 1, 10, Rain.speed) { Rain.speed = it }
+                  slider("Количество", 10, 150, Rain.count) { Rain.count = it }
+                  setContentView(root)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  syncing = true
+                  sw.isChecked = OverlayService.running
+                  syncing = false
+              }
+          }
+          EOF_FILE
+
+      - name: Build
+        working-directory: proj
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DollarRain-apk
+          path: proj/app/build/outputs/apk/debug/app-debug.apk
